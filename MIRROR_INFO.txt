@@ -1,0 +1,18 @@
+commit: f211d08afd3382318e60f829348b25c6e15fb0ae
+date: Fri Oct 16 15:08:31 2026 -0500
+tags:
+release_0.8
+release_0.9
+release_1.0
+release_1.1
+release_candidate_1.0rc2
+submodules:
+[submodule "OpenRGB"]
+	path = OpenRGB
+	url = https://gitlab.com/CalcProgrammer1/OpenRGB
+[submodule "Dependencies/QCodeEditor"]
+	path = Dependencies/QCodeEditor
+	url = https://github.com/justxi/QCodeEditor.git
+[submodule "Dependencies/SimplexNoise"]
+	path = Dependencies/SimplexNoise
+	url = https://github.com/SRombauts/SimplexNoise.git
