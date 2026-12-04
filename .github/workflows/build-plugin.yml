@@ -1,4 +1,4 @@
-name: Build Effects Plugin 1.1 with iDate and iWeather
+name: Build Effects Plugin 1.1 with iDate, iWeather and startup fix
 
 on:
   push:
@@ -18,7 +18,7 @@ jobs:
           git checkout f211d08afd3382318e60f829348b25c6e15fb0ae
           git submodule update --init --recursive
 
-      - name: Apply iDate + iWeather patch
+      - name: Apply iDate + iWeather + startup fix patch
         shell: bash
         working-directory: src
         run: |
@@ -246,6 +246,58 @@ jobs:
            struct Uniforms
            {
                float iTime = 0.f;
+          diff --git a/Effects/Shaders/ShaderRenderer.cpp b/Effects/Shaders/ShaderRenderer.cpp
+          index 6d23b03..e092733 100644
+          --- a/Effects/Shaders/ShaderRenderer.cpp
+          +++ b/Effects/Shaders/ShaderRenderer.cpp
+          @@ -28,6 +28,14 @@ void ShaderRenderer::Start()
+               shader_program->initialized = false;
+               shader_program->recompile = true;
+           
+          +    /*-------------------------------------------------*\
+          +    | Qt requires QOffscreenSurface::create() to run on the |
+          +    | GUI thread; create it here instead of in the render   |
+          +    | thread                                                |
+          +    \*-----------------------------------------------------*/
+          +    surface = new QOffscreenSurface();
+          +    surface->create();
+          +
+               running = true;
+               thread = new std::thread(&ShaderRenderer::RendererThreadFunction, this);
+           }
+          @@ -41,6 +49,12 @@ void ShaderRenderer::Stop()
+                   delete thread;
+                   thread = nullptr;
+               }
+          +
+          +    if(surface != nullptr)
+          +    {
+          +        delete surface;
+          +        surface = nullptr;
+          +    }
+           }
+           
+           void ShaderRenderer::SetFPS(int value)
+          @@ -52,9 +66,6 @@ void ShaderRenderer::RendererThreadFunction()
+           {
+               context_lock.lock();
+           
+          -    surface = new QOffscreenSurface();
+          -    surface->create();
+          -
+               context = new QOpenGLContext();
+               context->setFormat(surface->format());
+               context->create();
+          @@ -121,8 +132,8 @@ void ShaderRenderer::RendererThreadFunction()
+               }
+               program_lock.unlock();
+           
+          -    delete surface;
+               delete context;
+          +    context = nullptr;
+           }
+           
+           
           diff --git a/Effects/Shaders/Shaders.cpp b/Effects/Shaders/Shaders.cpp
           index cb814a9..9983c62 100644
           --- a/Effects/Shaders/Shaders.cpp
@@ -265,6 +317,44 @@ jobs:
            {
           +    ShaderWeather::Stop();
                delete ui;
+           }
+           
+          diff --git a/OpenRGBEffectTab.cpp b/OpenRGBEffectTab.cpp
+          index 9c3c0f4..1b1bf58 100644
+          --- a/OpenRGBEffectTab.cpp
+          +++ b/OpenRGBEffectTab.cpp
+          @@ -18,6 +18,8 @@
+           #include <QString>
+           #include <QTabBar>
+           #include <QTimer>
+          +#include <QPointer>
+          +#include <QTimer>
+           #include "OpenRGBEffectTab.h"
+           #include "OpenRGBEffectSettings.h"
+           #include "EffectListManager.h"
+          @@ -496,7 +498,23 @@ void OpenRGBEffectTab::LoadEffect(json effect_settings)
+               if(auto_start)
+               {
+                   effect->SetAutoStart(true);
+          -        dynamic_cast<OpenRGBEffectPage*>(ui->EffectTabs->widget(ui->EffectTabs->count() - 1))->StartEffect();
+          +
+          +        /*-------------------------------------------------*\
+          +        | Start auto-start effects after a short delay so   |
+          +        | OpenRGB's UI and event loop are fully up first.   |
+          +        | Starting a Shaders effect during startup profile  |
+          +        | loading crashed on Windows.                       |
+          +        \*-------------------------------------------------*/
+          +        QPointer<OpenRGBEffectPage> page = dynamic_cast<OpenRGBEffectPage*>(ui->EffectTabs->widget(ui->EffectTabs->count() - 1));
+          +        int delay = OpenRGBEffectSettings::globalSettings.startup_timeout;
+          +
+          +        QTimer::singleShot(delay > 0 ? delay : 2000, this, [page]()
+          +        {
+          +            if(!page.isNull())
+          +            {
+          +                page->StartEffect();
+          +            }
+          +        });
+               }
            }
            
           PATCH_EOF
@@ -292,5 +382,5 @@ jobs:
       - name: Upload plugin
         uses: actions/upload-artifact@v4
         with:
-          name: OpenRGBEffectsPlugin-1.1-iDate-iWeather
+          name: OpenRGBEffectsPlugin-1.1-iDate-iWeather-startfix
           path: src/release/OpenRGBEffectsPlugin.dll
