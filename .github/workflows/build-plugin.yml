@@ -1,0 +1,93 @@
+name: Build Effects Plugin 1.1 with iDate
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build-plugin.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Get Effects Plugin 1.1 source
+        shell: bash
+        run: |
+          git clone --recurse-submodules https://gitlab.com/OpenRGBDevelopers/OpenRGBEffectsPlugin.git src
+          cd src
+          git checkout f211d08afd3382318e60f829348b25c6e15fb0ae
+          git submodule update --init --recursive
+
+      - name: Apply iDate patch
+        shell: bash
+        working-directory: src
+        run: |
+          cat > idate.patch <<'PATCH_EOF'
+          diff --git a/Effects/Shaders/ShaderPass.cpp b/Effects/Shaders/ShaderPass.cpp
+          index 53d628e..b71d460 100644
+          --- a/Effects/Shaders/ShaderPass.cpp
+          +++ b/Effects/Shaders/ShaderPass.cpp
+          @@ -8,6 +8,7 @@
+           \*---------------------------------------------------------*/
+           
+           #include "ShaderPass.h"
+          +#include <QDateTime>
+           #include "RGBControllerInterface.h"
+           
+           #ifdef __linux__
+          @@ -140,6 +141,20 @@ void ShaderPass::Draw(const Uniforms& uniforms, GLenum unit, QOpenGLFunctions *g
+           
+                   program->setUniformValue("iTime", uniforms.iTime);
+           
+          +        /*-----------------------------------------------------*\
+          +        | iDate (Shadertoy convention): year, month (0-11),     |
+          +        | day of month, local seconds since midnight            |
+          +        \*-----------------------------------------------------*/
+          +        {
+          +            QDateTime now = QDateTime::currentDateTime();
+          +            QTime     tod = now.time();
+          +            program->setUniformValue("iDate", QVector4D(
+          +                (float)now.date().year(),
+          +                (float)(now.date().month() - 1),
+          +                (float)now.date().day(),
+          +                (float)(tod.msecsSinceStartOfDay() / 1000.0)));
+          +        }
+          +
+                   if(uniforms.iAudio != nullptr)
+                   {
+                       program->setUniformValueArray("iAudio", uniforms.iAudio, 256, 1);
+          @@ -291,6 +306,7 @@ std::string ShaderPass::MakeFragmentShader(std::string pre_processor_version, st
+                       "uniform vec3      iResolution;\n"
+                       "uniform vec4      iMouse;\n"
+                       "uniform float     iTime;\n"
+          +            "uniform vec4      iDate;\n"
+                       "uniform float     iAudio[256];\n"
+                       "uniform sampler2D iChannel0;\n"
+                       "uniform sampler2D iChannel1;\n"
+          PATCH_EOF
+          git apply --verbose idate.patch
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          modules: 'qt5compat'
+
+      - name: Set up Visual Studio compiler
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build
+        shell: cmd
+        working-directory: src
+        env:
+          CL: /MP
+        run: |
+          qmake OpenRGBEffectsPlugin.pro CONFIG-=debug_and_release CONFIG+=release || exit /b 1
+          nmake || exit /b 1
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenRGBEffectsPlugin-1.1-iDate
+          path: src/release/OpenRGBEffectsPlugin.dll
