@@ -1,4 +1,4 @@
-name: Build Effects Plugin 1.1 with iDate
+name: Build Effects Plugin 1.1 with iDate and iWeather
 
 on:
   push:
@@ -18,24 +18,173 @@ jobs:
           git checkout f211d08afd3382318e60f829348b25c6e15fb0ae
           git submodule update --init --recursive
 
-      - name: Apply iDate patch
+      - name: Apply iDate + iWeather patch
         shell: bash
         working-directory: src
         run: |
           cat > idate.patch <<'PATCH_EOF'
           diff --git a/Effects/Shaders/ShaderPass.cpp b/Effects/Shaders/ShaderPass.cpp
-          index 53d628e..b71d460 100644
+          index 53d628e..a48ff5b 100644
           --- a/Effects/Shaders/ShaderPass.cpp
           +++ b/Effects/Shaders/ShaderPass.cpp
-          @@ -8,6 +8,7 @@
+          @@ -8,6 +8,156 @@
            \*---------------------------------------------------------*/
            
            #include "ShaderPass.h"
           +#include <QDateTime>
+          +#include <mutex>
+          +#include <condition_variable>
+          +#include <chrono>
+          +
+          +#ifdef _WIN32
+          +#ifndef NOMINMAX
+          +#define NOMINMAX
+          +#endif
+          +#include <windows.h>
+          +#include <winhttp.h>
+          +#pragma comment(lib, "winhttp.lib")
+          +#endif
+          +
+          +/*---------------------------------------------------------*\
+          +| Weather location (Lafayette, Indiana)                     |
+          +\*---------------------------------------------------------*/
+          +#define WEATHER_HOST L"api.open-meteo.com"
+          +#define WEATHER_PATH L"/v1/forecast?latitude=40.4167&longitude=-86.8753&current=weather_code,cloud_cover,precipitation,temperature_2m"
+          +
+          +namespace
+          +{
+          +    std::mutex              weather_mutex;
+          +    std::condition_variable weather_cv;
+          +    std::thread             weather_thread;
+          +    bool                    weather_stop  = false;
+          +    int                     weather_users = 0;
+          +    float                   weather_value[4] = { -1.f, 0.f, 0.f, 0.f };
+          +
+          +#ifdef _WIN32
+          +    std::string WeatherHttpGet()
+          +    {
+          +        std::string body;
+          +        HINTERNET session = WinHttpOpen(L"OpenRGBEffectsPlugin", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+          +                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+          +        if(!session)
+          +        {
+          +            return body;
+          +        }
+          +        WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);
+          +
+          +        HINTERNET connect = WinHttpConnect(session, WEATHER_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
+          +        HINTERNET request = connect ? WinHttpOpenRequest(connect, L"GET", WEATHER_PATH, NULL, WINHTTP_NO_REFERER,
+          +                                                         WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+          +
+          +        if(request
+          +        && WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
+          +        && WinHttpReceiveResponse(request, NULL))
+          +        {
+          +            DWORD size = 0;
+          +            while(WinHttpQueryDataAvailable(request, &size) && size > 0)
+          +            {
+          +                std::string chunk(size, '\0');
+          +                DWORD read = 0;
+          +                if(!WinHttpReadData(request, &chunk[0], size, &read) || read == 0)
+          +                {
+          +                    break;
+          +                }
+          +                body.append(chunk, 0, read);
+          +            }
+          +        }
+          +
+          +        if(request) WinHttpCloseHandle(request);
+          +        if(connect) WinHttpCloseHandle(connect);
+          +        WinHttpCloseHandle(session);
+          +        return body;
+          +    }
+          +#else
+          +    std::string WeatherHttpGet()
+          +    {
+          +        return "";
+          +    }
+          +#endif
+          +
+          +    bool WeatherFetch()
+          +    {
+          +        try
+          +        {
+          +            json j = json::parse(WeatherHttpGet());
+          +            const json& c = j.at("current");
+          +            float v[4] =
+          +            {
+          +                c.at("weather_code").get<float>(),
+          +                c.at("cloud_cover").get<float>(),
+          +                c.at("precipitation").get<float>(),
+          +                c.at("temperature_2m").get<float>()
+          +            };
+          +            std::lock_guard<std::mutex> lock(weather_mutex);
+          +            for(int i = 0; i < 4; i++)
+          +            {
+          +                weather_value[i] = v[i];
+          +            }
+          +            return true;
+          +        }
+          +        catch(...)
+          +        {
+          +            return false;
+          +        }
+          +    }
+          +
+          +    void WeatherLoop()
+          +    {
+          +        std::unique_lock<std::mutex> lock(weather_mutex);
+          +        while(!weather_stop)
+          +        {
+          +            lock.unlock();
+          +            bool ok = WeatherFetch();
+          +            lock.lock();
+          +
+          +            /*-------------------------------------------------*\
+          +            | Refresh every 15 minutes, retry after 1 on error  |
+          +            \*-------------------------------------------------*/
+          +            weather_cv.wait_for(lock, ok ? std::chrono::minutes(15) : std::chrono::minutes(1),
+          +                                []{ return weather_stop; });
+          +        }
+          +    }
+          +}
+          +
+          +void ShaderWeather::Start()
+          +{
+          +    std::lock_guard<std::mutex> lock(weather_mutex);
+          +    if(weather_users++ == 0)
+          +    {
+          +        weather_stop   = false;
+          +        weather_thread = std::thread(WeatherLoop);
+          +    }
+          +}
+          +
+          +void ShaderWeather::Stop()
+          +{
+          +    {
+          +        std::lock_guard<std::mutex> lock(weather_mutex);
+          +        if(weather_users == 0 || --weather_users > 0)
+          +        {
+          +            return;
+          +        }
+          +        weather_stop = true;
+          +    }
+          +    weather_cv.notify_all();
+          +    if(weather_thread.joinable())
+          +    {
+          +        weather_thread.join();
+          +    }
+          +}
+          +
+          +QVector4D ShaderWeather::Get()
+          +{
+          +    std::lock_guard<std::mutex> lock(weather_mutex);
+          +    return QVector4D(weather_value[0], weather_value[1], weather_value[2], weather_value[3]);
+          +}
            #include "RGBControllerInterface.h"
            
            #ifdef __linux__
-          @@ -140,6 +141,20 @@ void ShaderPass::Draw(const Uniforms& uniforms, GLenum unit, QOpenGLFunctions *g
+          @@ -140,6 +290,22 @@ void ShaderPass::Draw(const Uniforms& uniforms, GLenum unit, QOpenGLFunctions *g
            
                    program->setUniformValue("iTime", uniforms.iTime);
            
@@ -53,17 +202,71 @@ jobs:
           +                (float)(tod.msecsSinceStartOfDay() / 1000.0)));
           +        }
           +
+          +        program->setUniformValue("iWeather", ShaderWeather::Get());
+          +
                    if(uniforms.iAudio != nullptr)
                    {
                        program->setUniformValueArray("iAudio", uniforms.iAudio, 256, 1);
-          @@ -291,6 +306,7 @@ std::string ShaderPass::MakeFragmentShader(std::string pre_processor_version, st
+          @@ -291,6 +457,8 @@ std::string ShaderPass::MakeFragmentShader(std::string pre_processor_version, st
                        "uniform vec3      iResolution;\n"
                        "uniform vec4      iMouse;\n"
                        "uniform float     iTime;\n"
           +            "uniform vec4      iDate;\n"
+          +            "uniform vec4      iWeather;\n"
                        "uniform float     iAudio[256];\n"
                        "uniform sampler2D iChannel0;\n"
                        "uniform sampler2D iChannel1;\n"
+          diff --git a/Effects/Shaders/ShaderPass.h b/Effects/Shaders/ShaderPass.h
+          index 548ce37..e80a74a 100644
+          --- a/Effects/Shaders/ShaderPass.h
+          +++ b/Effects/Shaders/ShaderPass.h
+          @@ -18,12 +18,25 @@
+           #include <QOpenGLContext>
+           #include <QOpenGLFunctions>
+           #include <QOpenGLTexture>
+          +#include <QVector4D>
+           #include <thread>
+           #include <nlohmann/json.hpp>
+           #include "ShaderPassData.h"
+           
+           using json = nlohmann::json;
+           
+          +/*---------------------------------------------------------*\
+          +| Live weather for shaders (iWeather uniform)               |
+          +| x = WMO weather code (-1 until first fetch)               |
+          +| y = cloud cover %, z = precipitation mm, w = temp C       |
+          +\*---------------------------------------------------------*/
+          +namespace ShaderWeather
+          +{
+          +    void      Start();
+          +    void      Stop();
+          +    QVector4D Get();
+          +}
+          +
+           struct Uniforms
+           {
+               float iTime = 0.f;
+          diff --git a/Effects/Shaders/Shaders.cpp b/Effects/Shaders/Shaders.cpp
+          index cb814a9..9983c62 100644
+          --- a/Effects/Shaders/Shaders.cpp
+          +++ b/Effects/Shaders/Shaders.cpp
+          @@ -23,6 +23,8 @@ Shaders::Shaders(QWidget *parent) :
+           {
+               ui->setupUi(this);
+           
+          +    ShaderWeather::Start();
+          +
+               SetDynamicStrings();
+               EffectDetails.EffectClassName   = ClassName();
+               EffectDetails.MaxSpeed          = 2000;
+          @@ -105,6 +107,7 @@ Shaders::Shaders(QWidget *parent) :
+           
+           Shaders::~Shaders()
+           {
+          +    ShaderWeather::Stop();
+               delete ui;
+           }
+           
           PATCH_EOF
           git apply --verbose idate.patch
 
@@ -89,5 +292,5 @@ jobs:
       - name: Upload plugin
         uses: actions/upload-artifact@v4
         with:
-          name: OpenRGBEffectsPlugin-1.1-iDate
+          name: OpenRGBEffectsPlugin-1.1-iDate-iWeather
           path: src/release/OpenRGBEffectsPlugin.dll
