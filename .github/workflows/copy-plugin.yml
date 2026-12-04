@@ -1,0 +1,42 @@
+name: Copy Effects Plugin source
+
+on:
+  push:
+    paths:
+      - '.github/workflows/copy-plugin.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get Effects Plugin source from GitLab
+        run: |
+          git clone https://gitlab.com/OpenRGBDevelopers/OpenRGBEffectsPlugin.git src
+          cd src
+          # The exact plugin version installed (1.1, f211d08a); fall back to latest if missing
+          git checkout f211d08afd3382318e60f829348b25c6e15fb0ae || echo "version not found, using latest"
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "date: $(git log -1 --format=%cd)"
+            echo "tags:"; git tag
+            echo "submodules:"; cat .gitmodules 2>/dev/null || echo none
+          } > ../MIRROR_INFO.txt
+
+      - name: Save it to the plugin-src branch of this repo
+        run: |
+          mkdir out
+          cd src
+          git archive HEAD | tar -x -C ../out
+          cd ../out
+          rm -rf .github
+          cp ../MIRROR_INFO.txt .
+          git init -q -b plugin-src
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Effects Plugin source copy"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" plugin-src
